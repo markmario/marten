@@ -24,15 +24,23 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
     private ValueTypeIdGeneration(Type outerType, PropertyInfo valueProperty, Type simpleType, ConstructorInfo ctor)
         : base(outerType, simpleType, valueProperty, ctor)
     {
-        _selector = typeof(ValueTypeIdSelectClause<,>).CloseAndBuildAs<IScalarSelectClause>(this, OuterType,
-            SimpleType);
+        // Use different select clause based on whether the outer type is a class or struct
+        var selectClauseType = outerType.IsClass
+            ? typeof(ClassValueTypeIdSelectClause<,>)
+            : typeof(ValueTypeIdSelectClause<,>);
+
+        _selector = selectClauseType.CloseAndBuildAs<IScalarSelectClause>(this, OuterType, SimpleType);
     }
 
     private ValueTypeIdGeneration(Type outerType, PropertyInfo valueProperty, Type simpleType, MethodInfo builder)
         : base(outerType, simpleType, valueProperty, builder)
     {
-        _selector = typeof(ValueTypeIdSelectClause<,>).CloseAndBuildAs<IScalarSelectClause>(this, OuterType,
-            SimpleType);
+        // Use different select clause based on whether the outer type is a class or struct
+        var selectClauseType = outerType.IsClass
+            ? typeof(ClassValueTypeIdSelectClause<,>)
+            : typeof(ValueTypeIdSelectClause<,>);
+
+        _selector = selectClauseType.CloseAndBuildAs<IScalarSelectClause>(this, OuterType, SimpleType);
     }
 
     public bool IsNumeric => false;
@@ -77,7 +85,19 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
 
     private void generateLongWrapper(GeneratedMethod method, DocumentMapping mapping, Use document)
     {
-        var isDefault = mapping.IdMember.GetRawMemberType()!.IsNullable() ? $"{mapping.IdMember.Name} == null" : $"{mapping.IdMember.Name}.Value == default";
+        string isDefault;
+        if (OuterType.IsClass)
+        {
+            isDefault = $"{mapping.IdMember.Name} == null || {mapping.IdMember.Name}.{ValueProperty.Name} == default";
+        }
+        else if (mapping.IdMember.GetRawMemberType()!.IsNullable())
+        {
+            isDefault = $"{mapping.IdMember.Name} == null";
+        }
+        else
+        {
+            isDefault = $"{mapping.IdMember.Name}.{ValueProperty.Name} == default";
+        }
 
         var database = Use.Type<IMartenDatabase>();
         if (Ctor != null)
@@ -96,7 +116,19 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
 
     private void generateIntWrapper(GeneratedMethod method, DocumentMapping mapping, Use document)
     {
-        var isDefault =  mapping.IdMember.GetRawMemberType()!.IsNullable() ? $"{mapping.IdMember.Name} == null" : $"{mapping.IdMember.Name}.Value == default";
+        string isDefault;
+        if (OuterType.IsClass)
+        {
+            isDefault = $"{mapping.IdMember.Name} == null || {mapping.IdMember.Name}.{ValueProperty.Name} == default";
+        }
+        else if (mapping.IdMember.GetRawMemberType()!.IsNullable())
+        {
+            isDefault = $"{mapping.IdMember.Name} == null";
+        }
+        else
+        {
+            isDefault = $"{mapping.IdMember.Name}.{ValueProperty.Name} == default";
+        }
 
         var database = Use.Type<IMartenDatabase>();
         if (Ctor != null)
@@ -115,7 +147,20 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
 
     private void generateGuidWrapper(GeneratedMethod method, DocumentMapping mapping, Use document)
     {
-        var isDefault = mapping.IdMember.GetRawMemberType()!.IsNullable() ? $"{mapping.IdMember.Name} == null" : $"{mapping.IdMember.Name}.Value == default";
+        string isDefault;
+        if (OuterType.IsClass)
+        {
+            // For class-based IDs, check for null or inner value being default
+            isDefault = $"{mapping.IdMember.Name} == null || {mapping.IdMember.Name}.{ValueProperty.Name} == default";
+        }
+        else if (mapping.IdMember.GetRawMemberType()!.IsNullable())
+        {
+            isDefault = $"{mapping.IdMember.Name} == null";
+        }
+        else
+        {
+            isDefault = $"{mapping.IdMember.Name}.{ValueProperty.Name} == default";
+        }
 
         var newGuid = $"{typeof(CombGuidIdGeneration).FullNameInCode()}.NewGuid()";
         var create = Ctor == null
@@ -144,7 +189,9 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
         }
 
         idGeneration = null;
-        if (idType.IsClass)
+
+        // Allow class-based strongly typed IDs if they are concrete (non-abstract) classes
+        if (idType.IsClass && idType.IsAbstract)
         {
             return false;
         }
@@ -154,7 +201,12 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
             return false;
         }
 
-        var properties = idType.GetProperties()
+        // For classes, include inherited properties using BindingFlags
+        var bindingFlags = idType.IsClass
+            ? BindingFlags.Public | BindingFlags.Instance
+            : BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+
+        var properties = idType.GetProperties(bindingFlags)
             .Where(x => DocumentMapping.ValidIdTypes.Contains(x.PropertyType))
             .ToArray();
 
@@ -196,6 +248,13 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
 
     public string ParameterValue(DocumentMapping mapping)
     {
+        // For class-based IDs, we don't need .Value unwrapping since they're already reference types
+        if (OuterType.IsClass)
+        {
+            return $"{mapping.IdMember.Name}.{ValueProperty.Name}";
+        }
+
+        // For nullable value type IDs, unwrap with .Value first
         if (mapping.IdMember.GetRawMemberType()!.IsNullable())
         {
             return $"{mapping.IdMember.Name}.Value.{ValueProperty.Name}";
@@ -240,7 +299,12 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
     {
         var dbType = PostgresqlProvider.Instance.ToParameterType(SimpleType);
 
-        if (mapping.IdMember.GetRawMemberType()!.IsNullable())
+        // For class-based IDs, no .Value unwrapping needed
+        if (OuterType.IsClass)
+        {
+            load.Frames.Code($"writer.Write(document.{mapping.IdMember.Name}.{ValueProperty.Name}, {{0}});", dbType);
+        }
+        else if (mapping.IdMember.GetRawMemberType()!.IsNullable())
         {
             load.Frames.Code($"writer.Write(document.{mapping.IdMember.Name}.Value.{ValueProperty.Name}, {{0}});", dbType);
         }
@@ -254,7 +318,14 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
     {
         var dbType = PostgresqlProvider.Instance.ToParameterType(SimpleType);
 
-        if (mapping.IdMember.GetRawMemberType()!.IsNullable())
+        // For class-based IDs, no .Value unwrapping needed
+        if (OuterType.IsClass)
+        {
+            load.Frames.Code(
+                $"await writer.WriteAsync(document.{mapping.IdMember.Name}.{ValueProperty.Name}, {{0}}, {{1}});",
+                dbType, Use.Type<CancellationToken>());
+        }
+        else if (mapping.IdMember.GetRawMemberType()!.IsNullable())
         {
             load.Frames.Code(
                 $"await writer.WriteAsync(document.{mapping.IdMember.Name}.Value.{ValueProperty.Name}, {{0}}, {{1}});",
@@ -274,6 +345,16 @@ public class ValueTypeIdGeneration: ValueTypeInfo, IIdGeneration, IStrongTypedId
 public class ValueTypeIdSelectClause<TOuter, TInner>: ValueTypeSelectClause<TOuter, TInner> where TOuter : struct
 {
     public ValueTypeIdSelectClause(ValueTypeIdGeneration idGeneration): base(
+        "d.id",
+        idGeneration.CreateWrapper<TOuter, TInner>()
+    )
+    {
+    }
+}
+
+public class ClassValueTypeIdSelectClause<TOuter, TInner>: ClassValueTypeSelectClause<TOuter, TInner> where TOuter : class
+{
+    public ClassValueTypeIdSelectClause(ValueTypeIdGeneration idGeneration): base(
         "d.id",
         idGeneration.CreateWrapper<TOuter, TInner>()
     )
